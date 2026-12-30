@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { supabase, supabaseConfigured } from './supabaseClient.js';
 
 const STORAGE_KEY = 'money-tracking-v1';
 
@@ -55,19 +56,29 @@ function fmtDate(iso) {
   return `${d.getDate()} ${MONTHS[d.getMonth()]} ${d.getFullYear()}`;
 }
 
+function normalizeData(parsed = {}) {
+  return {
+    transactions: Array.isArray(parsed.transactions) ? parsed.transactions : [],
+    categories: Array.isArray(parsed.categories) && parsed.categories.length ? parsed.categories : DEFAULT_CATEGORIES,
+    expected: Array.isArray(parsed.expected) ? parsed.expected : [],
+    savings: Array.isArray(parsed.savings) ? parsed.savings : [],
+  };
+}
+
 function loadData() {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return { transactions: [], categories: DEFAULT_CATEGORIES, expected: [] };
-    const parsed = JSON.parse(raw);
-    return {
-      transactions: Array.isArray(parsed.transactions) ? parsed.transactions : [],
-      categories: Array.isArray(parsed.categories) && parsed.categories.length ? parsed.categories : DEFAULT_CATEGORIES,
-      expected: Array.isArray(parsed.expected) ? parsed.expected : [],
-    };
+    if (!raw) return normalizeData();
+    return normalizeData(JSON.parse(raw));
   } catch {
-    return { transactions: [], categories: DEFAULT_CATEGORIES, expected: [] };
+    return normalizeData();
   }
+}
+
+function monthLabel(month) {
+  if (!month) return '';
+  const [y, m] = month.split('-').map(Number);
+  return `${MONTHS[(m || 1) - 1]} ${y}`;
 }
 
 // Period ranges: returns {start, end, prevStart, prevEnd, label} ISO dates, null = unbounded
@@ -167,6 +178,20 @@ export default function App() {
   const [receiveForm, setReceiveForm] = useState(null); // expected item + amount/date/categoryId
   const [expectedGraph, setExpectedGraph] = useState('month');
   const [newCategory, setNewCategory] = useState({ name: '', type: 'out' });
+  const [savingForm, setSavingForm] = useState(null); // {month, amount, note}
+  const [savingsYear, setSavingsYear] = useState(String(new Date().getFullYear()));
+  const [spendingGraph, setSpendingGraph] = useState('month');
+  const [user, setUser] = useState(null);
+  const [authLoading, setAuthLoading] = useState(supabaseConfigured);
+  const [authMode, setAuthMode] = useState('login');
+  const [authForm, setAuthForm] = useState({ email: '', password: '' });
+  const [authBusy, setAuthBusy] = useState(false);
+  const [syncStatus, setSyncStatus] = useState(supabaseConfigured ? 'Sign in to sync' : 'Local only — Supabase not configured');
+  const [cloudReady, setCloudReady] = useState(false);
+  const [localOnly, setLocalOnly] = useState(false);
+  const lastCloudJsonRef = useRef('');
+  const dataRef = useRef(data);
+  dataRef.current = data;
   const fileRef = useRef(null);
 
   useEffect(() => {
@@ -177,13 +202,124 @@ export default function App() {
     }
   }, [data]);
 
+  // Supabase Auth session
+  useEffect(() => {
+    if (!supabaseConfigured) return undefined;
+    let mounted = true;
+    supabase.auth.getSession().then(({ data: sessionData }) => {
+      if (!mounted) return;
+      setUser(sessionData.session?.user || null);
+      setAuthLoading(false);
+    });
+    const { data: listener } = supabase.auth.onAuthStateChange((_event, session) => {
+      setUser(session?.user || null);
+      setAuthLoading(false);
+      if (!session?.user) {
+        setCloudReady(false);
+        setSyncStatus('Sign in to sync');
+      }
+    });
+    return () => {
+      mounted = false;
+      listener.subscription.unsubscribe();
+    };
+  }, []);
+
+  // First cloud load for this user. If no row exists, upload this device's
+  // existing local data once (useful when first signing in on the laptop).
+  useEffect(() => {
+    if (!supabaseConfigured || !user) return undefined;
+    let cancelled = false;
+    setCloudReady(false);
+    setSyncStatus('Loading from Supabase…');
+    (async () => {
+      const { data: row, error } = await supabase
+        .from('money_data')
+        .select('data, updated_at')
+        .eq('id', user.id)
+        .maybeSingle();
+      if (cancelled) return;
+      if (error) {
+        setSyncStatus(`Sync error: ${error.message}`);
+        return;
+      }
+      if (row?.data) {
+        const cloudData = normalizeData(row.data);
+        lastCloudJsonRef.current = JSON.stringify(cloudData);
+        setData(cloudData);
+        setSyncStatus('Synced with Supabase');
+      } else {
+        const localData = normalizeData(dataRef.current);
+        const { error: insertError } = await supabase.from('money_data').upsert({
+          id: user.id,
+          data: localData,
+          updated_at: new Date().toISOString(),
+        });
+        if (cancelled) return;
+        if (insertError) {
+          setSyncStatus(`Sync error: ${insertError.message}`);
+          return;
+        }
+        lastCloudJsonRef.current = JSON.stringify(localData);
+        setSyncStatus('Local data uploaded to Supabase');
+      }
+      setCloudReady(true);
+    })();
+    return () => { cancelled = true; };
+  }, [user?.id]);
+
+  // Debounced cloud save after every change (last save wins across devices).
+  useEffect(() => {
+    if (!supabaseConfigured || !user || !cloudReady) return undefined;
+    const json = JSON.stringify(data);
+    if (json === lastCloudJsonRef.current) return undefined;
+    setSyncStatus('Saving to Supabase…');
+    const t = setTimeout(async () => {
+      const { error } = await supabase.from('money_data').upsert({
+        id: user.id,
+        data: normalizeData(data),
+        updated_at: new Date().toISOString(),
+      });
+      if (error) {
+        setSyncStatus(`Sync error: ${error.message}`);
+      } else {
+        lastCloudJsonRef.current = json;
+        setSyncStatus('Synced with Supabase');
+      }
+    }, 800);
+    return () => clearTimeout(t);
+  }, [data, user?.id, cloudReady]);
+
+  // Live updates from another signed-in device (requires Realtime enabled
+  // by supabase.sql; the app still syncs on load/save without it).
+  useEffect(() => {
+    if (!supabaseConfigured || !user || !cloudReady) return undefined;
+    const channel = supabase
+      .channel(`money-data-${user.id}`)
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'money_data', filter: `id=eq.${user.id}` },
+        (payload) => {
+          if (!payload.new?.data) return;
+          const cloudData = normalizeData(payload.new.data);
+          const json = JSON.stringify(cloudData);
+          if (json === lastCloudJsonRef.current || json === JSON.stringify(dataRef.current)) return;
+          lastCloudJsonRef.current = json;
+          setData(cloudData);
+          setSyncStatus('Updated from another device');
+        }
+      )
+      .subscribe();
+    return () => { supabase.removeChannel(channel); };
+  }, [user?.id, cloudReady]);
+
   useEffect(() => {
     if (!notice) return;
     const t = setTimeout(() => setNotice(''), 3500);
     return () => clearTimeout(t);
   }, [notice]);
 
-  const { transactions, categories, expected } = data;
+  const { transactions, categories, expected, savings } = data;
   const range = periodRange(period);
 
   const periodTx = useMemo(
@@ -225,6 +361,64 @@ export default function App() {
     });
   }, [transactions]);
   const monthlyMax = Math.max(...monthly2027.flatMap((m) => [m.inSum, m.outSum]), 1);
+
+  // ---- Monthly savings ----
+  const savingsYears = useMemo(() => {
+    const years = new Set([String(new Date().getFullYear()), '2027', savingsYear]);
+    savings.forEach((x) => { if (x.month) years.add(x.month.slice(0, 4)); });
+    return [...years].sort();
+  }, [savings, savingsYear]);
+  const savingsByMonth = useMemo(
+    () => MONTHS.map((label, i) => {
+      const month = `${savingsYear}-${String(i + 1).padStart(2, '0')}`;
+      const row = savings.find((x) => x.month === month);
+      return { label, month, amount: Number(row?.amount || 0), note: row?.note || '' };
+    }),
+    [savings, savingsYear]
+  );
+  const savingsMax = Math.max(...savingsByMonth.map((x) => x.amount), 1);
+  const savingsTotal = savings.reduce((sum, x) => sum + Number(x.amount || 0), 0);
+  const savingsThisMonth = savings.find((x) => x.month === todayISO().slice(0, 7))?.amount || 0;
+  const savingsAverage = savings.length ? savingsTotal / savings.length : 0;
+  let savingsCumulative = 0;
+  const savingsCumulativeSeries = savingsByMonth.map((x) => {
+    savingsCumulative += x.amount;
+    return savingsCumulative;
+  });
+
+  // ---- Spending graph ----
+  const spendingThisMonth = transactions
+    .filter((t) => t.type === 'out' && t.date.slice(0, 7) === todayISO().slice(0, 7))
+    .reduce((sum, t) => sum + Number(t.amount || 0), 0);
+  const lastMonthDate = new Date(new Date().getFullYear(), new Date().getMonth() - 1, 1);
+  const spendingLastMonth = transactions
+    .filter((t) => t.type === 'out' && t.date.slice(0, 7) === toISO(lastMonthDate).slice(0, 7))
+    .reduce((sum, t) => sum + Number(t.amount || 0), 0);
+  const spendingDailyAverage = spendingThisMonth / Math.max(new Date().getDate(), 1);
+  const spendingByMonth = useMemo(() => {
+    const base = new Date();
+    return Array.from({ length: 12 }, (_, i) => {
+      const d = new Date(base.getFullYear(), base.getMonth() - 11 + i, 1);
+      const prefix = toISO(d).slice(0, 7);
+      const total = transactions
+        .filter((t) => t.type === 'out' && t.date.startsWith(prefix))
+        .reduce((sum, t) => sum + Number(t.amount || 0), 0);
+      return { label: `${MONTHS[d.getMonth()]} ${String(d.getFullYear()).slice(2)}`, total };
+    });
+  }, [transactions]);
+  const spendingByDay = useMemo(() => {
+    const now = new Date();
+    const days = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
+    return Array.from({ length: days }, (_, i) => {
+      const date = toISO(new Date(now.getFullYear(), now.getMonth(), i + 1));
+      const total = transactions
+        .filter((t) => t.type === 'out' && t.date === date)
+        .reduce((sum, t) => sum + Number(t.amount || 0), 0);
+      return { label: String(i + 1), date, total };
+    });
+  }, [transactions]);
+  const spendingGraphData = spendingGraph === 'month' ? spendingByMonth : spendingByDay;
+  const spendingGraphMax = Math.max(...spendingGraphData.map((x) => x.total), 1);
 
   const activity = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -418,9 +612,69 @@ export default function App() {
     setNotice('Moved back to pending.');
   }
 
+  // ---- Auth ----
+  async function submitAuth(e) {
+    e.preventDefault();
+    if (!supabaseConfigured) return;
+    setAuthBusy(true);
+    try {
+      const email = authForm.email.trim();
+      const result = authMode === 'signup'
+        ? await supabase.auth.signUp({ email, password: authForm.password })
+        : await supabase.auth.signInWithPassword({ email, password: authForm.password });
+      if (result.error) throw result.error;
+      if (authMode === 'signup' && !result.data.session) {
+        setNotice('Account created. Confirm your email, then sign in.');
+        setAuthMode('login');
+      } else {
+        setNotice(authMode === 'signup' ? 'Account created and signed in.' : 'Signed in.');
+      }
+    } catch (err) {
+      setNotice(err.message || 'Sign-in failed.');
+    } finally {
+      setAuthBusy(false);
+    }
+  }
+  async function signOut() {
+    await supabase.auth.signOut();
+    setCloudReady(false);
+    setNotice('Signed out.');
+  }
+
+  // ---- Monthly savings actions ----
+  function openSaving(month = todayISO().slice(0, 7)) {
+    const existing = savings.find((x) => x.month === month);
+    setSavingForm({ month, amount: existing ? String(existing.amount) : '', note: existing?.note || '' });
+  }
+  function saveSaving(e) {
+    e.preventDefault();
+    const amount = Number(savingForm.amount);
+    if (!savingForm.month) return setNotice('Pick a month.');
+    if (Number.isNaN(amount) || amount < 0) return setNotice('Enter a valid saving amount.');
+    const record = {
+      id: `saving-${savingForm.month}`,
+      month: savingForm.month,
+      amount,
+      note: savingForm.note.trim(),
+      updatedAt: new Date().toISOString(),
+    };
+    setData((d) => ({
+      ...d,
+      savings: [...d.savings.filter((x) => x.month !== savingForm.month), record]
+        .sort((a, b) => a.month.localeCompare(b.month)),
+    }));
+    setSavingsYear(savingForm.month.slice(0, 4));
+    setSavingForm(null);
+    setNotice(`Saving updated for ${monthLabel(record.month)}.`);
+  }
+  function deleteSaving(month) {
+    if (!confirm(`Delete saving for ${monthLabel(month)}?`)) return;
+    setData((d) => ({ ...d, savings: d.savings.filter((x) => x.month !== month) }));
+  }
+
   // ---- JSON export / import ----
   function exportJSON() {
-    const payload = { app: 'money-tracking', version: 1, exportedAt: new Date().toISOString(), ...data };
+    const payload = { app: 'money-tracking', version: 2, exportedAt: new Date().toISOString(), ...normalizeData(data) };
     downloadBlob(new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' }), `money-tracking-${todayISO()}.json`);
     setNotice('JSON backup downloaded.');
   }
@@ -432,7 +686,8 @@ export default function App() {
         const incomingTx = Array.isArray(parsed.transactions) ? parsed.transactions : [];
         const incomingCats = Array.isArray(parsed.categories) ? parsed.categories : [];
         const incomingExp = Array.isArray(parsed.expected) ? parsed.expected : [];
-        if (!incomingTx.length && !incomingCats.length && !incomingExp.length) {
+        const incomingSavings = Array.isArray(parsed.savings) ? parsed.savings : [];
+        if (!incomingTx.length && !incomingCats.length && !incomingExp.length && !incomingSavings.length) {
           return setNotice('No money data found in that file.');
         }
         setData((d) => {
@@ -444,6 +699,11 @@ export default function App() {
             transactions: merge(d.transactions, incomingTx),
             categories: merge(d.categories, incomingCats),
             expected: merge(d.expected, incomingExp),
+            savings: (() => {
+              const months = new Set(d.savings.map((x) => x.month));
+              return [...d.savings, ...incomingSavings.filter((x) => x && x.month && !months.has(x.month))]
+                .sort((a, b) => a.month.localeCompare(b.month));
+            })(),
           };
         });
         setNotice('JSON imported (merged, duplicates skipped).');
@@ -491,9 +751,21 @@ export default function App() {
         row[t.type === 'in' ? 'Money In (₹)' : 'Money Out (₹)'] += Number(t.amount || 0);
         monthMap.set(key, row);
       }
+      for (const saving of savings) {
+        const row = monthMap.get(saving.month) || { Month: saving.month, 'Money In (₹)': 0, 'Money Out (₹)': 0 };
+        row['Saved (₹)'] = Number(saving.amount || 0);
+        monthMap.set(saving.month, row);
+      }
       const monthlyRows = [...monthMap.values()]
         .sort((a, b) => a.Month.localeCompare(b.Month))
-        .map((r) => ({ ...r, 'Balance (₹)': r['Money In (₹)'] - r['Money Out (₹)'] }));
+        .map((r) => ({
+          ...r,
+          'Saved (₹)': r['Saved (₹)'] || 0,
+          'Balance (₹)': r['Money In (₹)'] - r['Money Out (₹)'],
+        }));
+      const savingRows = [...savings]
+        .sort((a, b) => a.month.localeCompare(b.month))
+        .map((x) => ({ Month: x.month, 'Saved (₹)': Number(x.amount || 0), Note: x.note || '' }));
 
       const catMap = new Map();
       for (const t of transactions) {
@@ -519,6 +791,7 @@ export default function App() {
       XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(monthlyRows), 'Monthly Summary');
       XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet([...catMap.values()]), 'Category Summary');
       XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(expectedRows), 'Expected Money');
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(savingRows), 'Monthly Savings');
       XLSX.writeFile(wb, `money-tracking-${todayISO()}.xlsx`);
       setNotice('Excel file downloaded.');
     } catch {
@@ -540,6 +813,41 @@ export default function App() {
   const entryCats = entryForm ? categories.filter((c) => c.type === entryForm.type) : [];
   const receiveCats = categories.filter((c) => c.type === 'in');
 
+  if (supabaseConfigured && authLoading) {
+    return <div className="page auth-page"><div className="card auth-card"><h1>Money Tracking</h1><p className="muted">Checking sign-in…</p></div></div>;
+  }
+
+  if (supabaseConfigured && !user) {
+    return (
+      <div className="page auth-page">
+        <form className="card auth-card" onSubmit={submitAuth}>
+          <p className="eyebrow">Individual dashboard</p>
+          <h1>Welcome, Rajarajan</h1>
+          <p className="muted">Sign in with the same email on laptop and mobile. Your money data syncs through Supabase.</p>
+          {notice && <div className="notice" role="status">{notice}</div>}
+          <label>
+            Email
+            <input className="input" type="email" autoComplete="email" required value={authForm.email}
+              onChange={(e) => setAuthForm({ ...authForm, email: e.target.value })} />
+          </label>
+          <label>
+            Password
+            <input className="input" type="password" autoComplete={authMode === 'signup' ? 'new-password' : 'current-password'}
+              required minLength="6" value={authForm.password}
+              onChange={(e) => setAuthForm({ ...authForm, password: e.target.value })} />
+          </label>
+          <button className="btn btn-dark btn-full" type="submit" disabled={authBusy}>
+            {authBusy ? 'Please wait…' : authMode === 'signup' ? 'Create account' : 'Sign in'}
+          </button>
+          <button className="btn btn-light btn-full" type="button"
+            onClick={() => setAuthMode(authMode === 'signup' ? 'login' : 'signup')}>
+            {authMode === 'signup' ? 'Already have an account? Sign in' : 'First time? Create account'}
+          </button>
+        </form>
+      </div>
+    );
+  }
+
   return (
     <div className="page">
       <header className="header">
@@ -550,10 +858,23 @@ export default function App() {
         <div className="header-actions">
           <button className="btn btn-dark" onClick={() => openEntry('in')}>+ Add Money In</button>
           <button className="btn btn-light" onClick={() => openEntry('out')}>+ Add Spending</button>
+          {user && <button className="btn btn-light" onClick={signOut}>Sign out</button>}
         </div>
       </header>
 
       {notice && <div className="notice" role="status">{notice}</div>}
+      <div className={`sync-banner ${supabaseConfigured ? '' : 'sync-warning'}`} role="status">
+        <span>{syncStatus}{user?.email ? ` · ${user.email}` : ''}</span>
+        {!supabaseConfigured && !localOnly && (
+          <button className="btn btn-small btn-light" onClick={() => setLocalOnly(true)}>Use local only</button>
+        )}
+      </div>
+      {!supabaseConfigured && (
+        <p className="muted setup-note">
+          Supabase is not configured in this deployment, so data stays in this browser only. Add
+          VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY in Vercel, then redeploy. See README.md.
+        </p>
+      )}
 
       <section className="section">
         <div className="section-head">
@@ -632,6 +953,85 @@ export default function App() {
           <p className="legend">
             <i className="legend-dot dot-in" /> Money In <i className="legend-dot dot-out" /> Money Out
           </p>
+        </div>
+      </section>
+
+      <section className="section">
+        <div className="section-head">
+          <h2 className="teal-title">Monthly Savings</h2>
+          <span className="head-actions">
+            <select className="select" value={savingsYear} onChange={(e) => setSavingsYear(e.target.value)} aria-label="Savings year">
+              {savingsYears.map((y) => <option key={y} value={y}>{y}</option>)}
+            </select>
+            <button className="btn btn-teal" onClick={() => openSaving()}>Update Saving</button>
+          </span>
+        </div>
+        <div className="card savings-card">
+          <div className="stats stats-3">
+            <div className="stat"><span>Total saved</span><strong className="teal">{fmtINR(savingsTotal)}</strong></div>
+            <div className="stat"><span>This month</span><strong className="teal">{fmtINR(savingsThisMonth)}</strong></div>
+            <div className="stat"><span>Average / month</span><strong className="teal">{fmtINR(savingsAverage)}</strong></div>
+          </div>
+          <div className="graph-head"><span>Saved per month in {savingsYear}</span><span className="legend"><i className="legend-dot dot-teal" /> Monthly saving</span></div>
+          <div className="monthly savings-monthly">
+            {savingsByMonth.map((m) => (
+              <button type="button" className="month-col month-button" key={m.month}
+                title={`${monthLabel(m.month)}: ${fmtINR(m.amount)}`} onClick={() => openSaving(m.month)}>
+                <span className="month-bars single">
+                  <span className="month-bar month-teal" style={{ height: `${(m.amount / savingsMax) * 100}%` }} />
+                </span>
+                <span>{m.label}</span>
+              </button>
+            ))}
+          </div>
+          <p className="muted small">Tap a month to add or update that month's saving. Total-saved line reaches {fmtINR(savingsCumulativeSeries[savingsCumulativeSeries.length - 1] || 0)} in {savingsYear}.</p>
+          {savings.length === 0 ? (
+            <p className="muted">No monthly savings yet. Tap Update Saving each month.</p>
+          ) : (
+            <ul className="list">
+              {[...savings].sort((a, b) => b.month.localeCompare(a.month)).map((x) => (
+                <li key={x.id || x.month} className="list-row">
+                  <div className="list-main"><strong>{monthLabel(x.month)}</strong>{x.note ? <span className="muted">{x.note}</span> : null}</div>
+                  <strong className="amount teal">{fmtINR(x.amount)}</strong>
+                  <span className="row-actions">
+                    <button className="btn btn-small btn-light" onClick={() => openSaving(x.month)}>Edit</button>
+                    <button className="btn btn-small btn-light danger" onClick={() => deleteSaving(x.month)}>Delete</button>
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      </section>
+
+      <section className="section">
+        <div className="section-head">
+          <h2 className="red-title">Spending</h2>
+          <span className="toggle">
+            <button className={spendingGraph === 'month' ? 'toggle-on toggle-red' : ''} onClick={() => setSpendingGraph('month')}>By month</button>
+            <button className={spendingGraph === 'day' ? 'toggle-on toggle-red' : ''} onClick={() => setSpendingGraph('day')}>By day</button>
+          </span>
+        </div>
+        <div className="card spending-card">
+          <div className="stats stats-3">
+            <div className="stat"><span>This month</span><strong className="red">{fmtINR(spendingThisMonth)}</strong></div>
+            <div className="stat"><span>Last month</span><strong className="red">{fmtINR(spendingLastMonth)}</strong></div>
+            <div className="stat"><span>Daily average</span><strong className="red">{fmtINR(spendingDailyAverage)}</strong></div>
+          </div>
+          <div className="graph-head">
+            <span>{spendingGraph === 'month' ? 'Spending in the last 12 months' : 'Spending by day this month'}</span>
+            <span className="legend"><i className="legend-dot dot-red" /> Money Out</span>
+          </div>
+          <div className={`monthly spending-monthly ${spendingGraph === 'day' ? 'spending-daily' : ''}`}>
+            {spendingGraphData.map((m, i) => (
+              <div className="month-col" key={`${m.label}-${i}`} title={`${m.date ? fmtDate(m.date) : m.label}: ${fmtINR(m.total)}`}>
+                <div className="month-bars single">
+                  <div className="month-bar month-red" style={{ height: `${(m.total / spendingGraphMax) * 100}%` }} />
+                </div>
+                <span>{m.label}</span>
+              </div>
+            ))}
+          </div>
         </div>
       </section>
 
@@ -805,8 +1205,9 @@ export default function App() {
         <div className="card">
           <h3>Download &amp; backup</h3>
           <p className="muted">
-            Data is stored as JSON in this browser (localStorage). Download a JSON backup regularly, and import it on
-            another device to restore or merge.
+            {supabaseConfigured
+              ? 'Data syncs to Supabase for your signed-in account, with a local browser copy as backup. Download JSON regularly too.'
+              : 'Data is stored as JSON in this browser (localStorage) until Supabase env vars are added in Vercel. Download a JSON backup regularly.'}
           </p>
           <div className="backup-actions">
             <button className="btn btn-dark" onClick={exportExcel}>Download Excel</button>
@@ -916,6 +1317,38 @@ export default function App() {
             <button className="btn btn-dark btn-full" type="submit">
               {entryForm.id ? 'Save changes' : entryForm.type === 'in' ? 'Add Money In' : 'Add Spending'}
             </button>
+          </form>
+        </div>
+      )}
+
+      {savingForm && (
+        <div className="modal-backdrop" onClick={() => setSavingForm(null)}>
+          <form className="modal" onClick={(e) => e.stopPropagation()} onSubmit={saveSaving}>
+            <div className="modal-head">
+              <h3>Update monthly saving</h3>
+              <button type="button" className="icon-btn" onClick={() => setSavingForm(null)} aria-label="Close">×</button>
+            </div>
+            <label>
+              Month
+              <input className="input" type="month" required value={savingForm.month}
+                onChange={(e) => {
+                  const month = e.target.value;
+                  const existing = savings.find((x) => x.month === month);
+                  setSavingForm({ month, amount: existing ? String(existing.amount) : '', note: existing?.note || '' });
+                }} />
+            </label>
+            <label>
+              Saved amount (₹)
+              <input className="input" type="number" inputMode="decimal" min="0" step="0.01" placeholder="0.00"
+                value={savingForm.amount} onChange={(e) => setSavingForm({ ...savingForm, amount: e.target.value })} autoFocus />
+            </label>
+            <label>
+              Note
+              <input className="input" placeholder="e.g. Saved in bank / car fund" value={savingForm.note}
+                onChange={(e) => setSavingForm({ ...savingForm, note: e.target.value })} />
+            </label>
+            <p className="muted small">Updating the same month replaces its saved amount.</p>
+            <button className="btn btn-teal btn-full" type="submit">Save monthly saving</button>
           </form>
         </div>
       )}
